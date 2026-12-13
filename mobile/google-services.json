@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "493969312589",
+    "project_id": "firesmartsystem-39501",
+    "storage_bucket": "firesmartsystem-39501.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:493969312589:android:a1d776d5f22f8c290c4504",
+        "android_client_info": {
+          "package_name": "com.example.flutter_premier_projet"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAsKzaiGQQj-TAf0DxIRQ3JYNUabo8vQsw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

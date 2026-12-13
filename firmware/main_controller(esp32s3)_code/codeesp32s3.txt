@@ -1,0 +1,468 @@
+ #include <Wire.h>
+#include <LiquidCrystal_PCF8574.h>
+#include <DHT.h>
+#include <HardwareSerial.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <ArduinoJson.h>
+#include <ESP32Servo.h>
+
+LiquidCrystal_PCF8574 lcd(0x27);
+
+#define DHTPIN 0
+#define DHTTYPE DHT22  
+DHT dht(DHTPIN, DHTTYPE);
+
+#define MQ2_PIN 4   // مستشعر الدخان (MQ2)
+#define MQ5_PIN  1 // مستشعر الغاز (MQ5)
+#define FLAME_90_PIN 2   // نفس المستشعر الحالي
+#define FLAME_180_PIN 38
+#define FLAME_0_PIN 5
+
+#define GREEN_LED 36
+#define RED_LED 45
+
+#define FAN_RELAY 40
+#define PUMP_RELAY 41
+
+HardwareSerial sim800l(1);
+#define SIM800_TX 17
+#define SIM800_RX 16
+
+Servo fireServo;
+#define SERVO_PIN 15  // غير هذا الرقم حسب توصيلك
+
+const char *ssid = "TP-LINK_E05ED0";
+const char *password = "987654321";
+
+const char* serverURL = "https://fireguardbackend.onrender.com/api/receive-sensor-data/";
+const char* statusURLBase = "https://fireguardbackend.onrender.com/api/get-device-status/";
+const char* emergencyNumbersURL = "https://fireguardbackend.onrender.com/api/get-emergency-numbers/abc123/";
+const char* SYSTEM_CODE = "abc123";
+
+WiFiClientSecure client;
+
+unsigned long lastMessageTime = 0;
+unsigned long lastDataSendTime = 0;
+const unsigned long messageDelay = 5000;
+const unsigned long dataSendInterval = 5000;
+
+unsigned long dangerStartTimePump = 0;
+unsigned long dangerStartTimeFan = 0;
+
+unsigned long dangerClearedTime = 0;
+bool dangerWasActive = false;
+bool recoveryMessageSent = false;
+
+bool flameAlertSent = false;
+bool gasAlertSent = false;
+bool smokeAlertSent = false;
+bool tempAlertSent = false;
+
+bool autoPumpTriggered = false;
+bool autoFanTriggered = false;
+
+bool manualPump = false;
+bool manualFan = false;
+
+bool allowManualPump = true;
+bool allowManualFan = true;
+
+bool lastPumpStatus = false;
+bool lastFanStatus = false;
+
+
+unsigned long previousRedBlink = 0;
+const long redBlinkInterval = 50;  // نصف ثانية وميض
+bool redLedState = false;
+
+
+void setup() {
+  Wire.begin(20, 19);
+  lcd.begin(16, 2);
+  lcd.setBacklight(255);
+  dht.begin();
+
+  pinMode(MQ2_PIN, INPUT);  // مستشعر الدخان
+  pinMode(MQ5_PIN, INPUT);  // مستشعر الغاز
+  pinMode(FLAME_0_PIN, INPUT);
+  pinMode(FLAME_90_PIN, INPUT);
+  pinMode(FLAME_180_PIN, INPUT);
+  pinMode(GREEN_LED, OUTPUT);
+  pinMode(RED_LED, OUTPUT);
+  pinMode(FAN_RELAY, OUTPUT);
+  pinMode(PUMP_RELAY, OUTPUT);
+
+  digitalWrite(GREEN_LED, HIGH);
+  digitalWrite(RED_LED, LOW);
+  digitalWrite(FAN_RELAY, HIGH);
+  digitalWrite(PUMP_RELAY, HIGH);
+
+  fireServo.attach(SERVO_PIN);
+  fireServo.write(90);  // الوضعية المتوسطة (افتراضيًا)
+
+  Serial.begin(115200);
+  sim800l.begin(9600, SERIAL_8N1, SIM800_RX, SIM800_TX);
+  sendATCommand("AT");
+  sendATCommand("AT+CMGF=1");
+  sendATCommand("AT+CSCS=\"GSM\"");
+    // 🔍 فحص قوة الإشارة بدون استخدام دالة
+  sim800l.println("AT+CSQ");  // أمر فحص الإشارة
+  delay(1000);  // انتظار استجابة الوحدة
+
+  while (sim800l.available()) {
+    String response = sim800l.readString();
+    Serial.print("📶 قوة الإشارة (CSQ): ");
+    Serial.println(response);  // مثل: +CSQ: 20,0
+  }
+
+
+  WiFi.begin(ssid, password);
+  WiFi.setSleep(false);
+
+  unsigned long startAttemptTime = millis();
+  Serial.print("🚀 محاولة الاتصال بـ WiFi");
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < 5000) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n✅ متصل بالـ WiFi");
+    client.setInsecure();
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Online Mode");
+    lcd.setCursor(0, 1);
+    lcd.print("CodeSys: abc123");
+  } else {
+    Serial.println("\n⚠️ لم يتم الاتصال بالـ WiFi، تشغيل النظام محليًا");
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Offline Mode...");
+    lcd.setCursor(0, 1);
+    lcd.print("Check your internet");
+  }
+
+  delay(10000); // عرض الرسالة 10 ثوانٍ فقط
+}
+
+void loop() {
+  // 1. قراءة المستشعرات
+  float temperature = dht.readTemperature();
+  int gasValue = analogRead(MQ5_PIN);
+  int smokeValue = analogRead(MQ2_PIN);
+  int flame0 = digitalRead(FLAME_0_PIN);
+  int flame90 = digitalRead(FLAME_90_PIN);
+  int flame180 = digitalRead(FLAME_180_PIN);
+
+  // 2. تحديد الحالات
+  bool flameDetected = flame0 == HIGH || flame90 == HIGH || flame180 == HIGH;
+  bool gasDetected = (gasValue > 1200);
+  bool smokeDetected = (smokeValue > 1200 && smokeValue <= 3000);
+  bool highTemp = temperature >= 45;
+  bool danger = flameDetected || gasDetected || smokeDetected || highTemp;
+
+  // 3. التحكم الفوري في الأجهزة
+  digitalWrite(GREEN_LED, !danger);
+
+
+  if (danger) {
+  if (millis() - previousRedBlink >= redBlinkInterval) {
+    previousRedBlink = millis();
+    redLedState = !redLedState;
+    digitalWrite(RED_LED, redLedState);
+  }
+} else {
+  digitalWrite(RED_LED, LOW);  // إطفاء المصباح عند عدم وجود خطر
+  redLedState = false;
+}
+
+  
+  if (flameDetected) {
+    if (flame0 == HIGH) fireServo.write(0);
+    else if (flame90 == HIGH) fireServo.write(90);
+    else if (flame180 == HIGH) fireServo.write(150);
+  } else {
+    fireServo.write(90);
+  }
+
+  // 4. التعامل مع العمليات غير الحرجة
+ handleNonCriticalOperations(temperature, gasDetected, gasValue, 
+                            smokeDetected, smokeValue, flameDetected, 
+                            danger, highTemp); 
+  
+  delay(100); // تقليل التأخير من 500 إلى 100
+}
+
+void handleNonCriticalOperations(float temperature, bool gasDetected, int gasValue, 
+                               bool smokeDetected, int smokeValue, bool flameDetected, 
+                               bool danger, bool highTemp) {
+  // عرض البيانات على الشاشة
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("T: "); lcd.print(temperature, 1); lcd.print("C  ");
+  lcd.setCursor(0, 1);
+  lcd.print("G: "); lcd.print(gasDetected ? "Y" : "N");
+  lcd.print(" S: "); lcd.print(smokeDetected ? "Y" : "N");
+  lcd.print(" F: "); lcd.print(flameDetected ? "Y" : "N");
+
+  updateManualStatus();
+
+  // تتبع حالة الخطر وزواله
+  if (danger) {
+    dangerWasActive = true;
+    recoveryMessageSent = false;
+  } else if (dangerWasActive && !recoveryMessageSent) {
+    if (dangerClearedTime == 0) dangerClearedTime = millis();
+    if (millis() - dangerClearedTime >= 5000) {
+      sendAlertMessages("End of alert: Danger stopped.");
+      recoveryMessageSent = true;
+      dangerWasActive = false;
+      dangerClearedTime = 0;
+      flameAlertSent = gasAlertSent = smokeAlertSent = tempAlertSent = false;
+    }
+  } else {
+    dangerClearedTime = 0;
+  }
+
+  // رسائل الإنذار
+  if (danger && millis() - lastMessageTime > messageDelay) {
+    if (flameDetected && !flameAlertSent) {
+      sendAlertMessages(" Alert: Fire detected! Danger location: https://maps.app.goo.gl/fYdGfoDz4PFA4k9C7 ");
+      flameAlertSent = true;
+    }
+    if (gasDetected && !gasAlertSent) {
+      sendAlertMessages("Alert: Gas detected! Danger location: https://maps.app.goo.gl/fYdGfoDz4PFA4k9C7 ");
+      gasAlertSent = true;
+    }
+    if (smokeDetected && !smokeAlertSent) {
+      sendAlertMessages(" Alert: Smoke detected! Danger location: https://maps.app.goo.gl/fYdGfoDz4PFA4k9C7 ");
+      smokeAlertSent = true;
+    }
+    if (highTemp && !tempAlertSent) {
+      sendAlertMessages("Alert: High temperature! Danger location: https://maps.app.goo.gl/fYdGfoDz4PFA4k9C7 ");
+      tempAlertSent = true;
+    }
+    lastMessageTime = millis();
+  }
+
+  // المنطق الرئيسي للتحكم
+  if (danger) {
+    if (flameDetected && !manualPump && !autoPumpTriggered) {
+      if (autoFanTriggered) {
+        digitalWrite(PUMP_RELAY, LOW);
+        digitalWrite(FAN_RELAY, HIGH);
+        autoPumpTriggered = true;
+        allowManualPump = false;
+        Serial.println("🚿 تم تشغيل المضخة فورًا لأن المروحة تعمل");
+        sendDeviceStatus(true, manualFan || autoFanTriggered);
+        lastPumpStatus = true;
+      } else {
+        if (dangerStartTimePump == 0) dangerStartTimePump = millis();
+        else if (millis() - dangerStartTimePump >= 10000) {
+          digitalWrite(PUMP_RELAY, LOW);
+          digitalWrite(FAN_RELAY, HIGH);
+          autoPumpTriggered = true;
+          allowManualPump = false;
+          Serial.println("🚿 تم تشغيل المضخة تلقائيًا بعد 10 ثانية");
+          sendDeviceStatus(true, manualFan || autoFanTriggered);
+          lastPumpStatus = true;
+        }
+      }
+    }
+
+    if (!flameDetected && (gasDetected || smokeDetected || highTemp) && !manualFan && !autoFanTriggered) {
+      if (dangerStartTimeFan == 0) dangerStartTimeFan = millis();
+      else if (millis() - dangerStartTimeFan >= 10000) {
+        digitalWrite(FAN_RELAY, LOW);
+        digitalWrite(PUMP_RELAY, HIGH);
+        autoFanTriggered = true;
+        allowManualFan = false;
+        Serial.println("💨 تم تشغيل المروحة تلقائيًا بعد 10 ثانية");
+        sendDeviceStatus(manualPump || autoPumpTriggered, true);
+        lastFanStatus = true;
+      }
+    }
+
+    if (allowManualPump && manualPump) digitalWrite(PUMP_RELAY, LOW);
+    if (allowManualFan && manualFan) digitalWrite(FAN_RELAY, LOW);
+  } else {
+    dangerStartTimePump = 0;
+    dangerStartTimeFan = 0;
+
+    bool currentPumpStatus = manualPump || autoPumpTriggered;
+    bool currentFanStatus = manualFan || autoFanTriggered;
+
+    if ((autoPumpTriggered || autoFanTriggered) && (lastPumpStatus || lastFanStatus)) {
+      sendDeviceStatus(false, false);
+      Serial.println("📤 تم إرسال حالة الإيقاف بعد زوال الخطر");
+      lastPumpStatus = false;
+      lastFanStatus = false;
+    }
+
+    autoPumpTriggered = false;
+    autoFanTriggered = false;
+    allowManualPump = true;
+    allowManualFan = true;
+    digitalWrite(PUMP_RELAY, manualPump ? LOW : HIGH);
+    digitalWrite(FAN_RELAY, manualFan ? LOW : HIGH);
+    flameAlertSent = gasAlertSent = smokeAlertSent = tempAlertSent = false;
+  }
+
+  if (millis() - lastDataSendTime >= dataSendInterval) {
+    sendSensorData(temperature, gasDetected, gasValue, smokeDetected, smokeValue, flameDetected);
+    lastDataSendTime = millis();
+  }
+}
+
+void sendAlertMessages(String message) {
+  String numbers = getEmergencyNumbers();
+  int indexStart = 0;
+  while (indexStart >= 0) {
+    int indexEnd = numbers.indexOf(",", indexStart);
+    if (indexEnd == -1) indexEnd = numbers.length();
+    String phoneNumber = numbers.substring(indexStart, indexEnd);
+    phoneNumber.trim();
+    if (phoneNumber.length() > 0) {
+      sendMessage(phoneNumber, message);
+    }
+    indexStart = indexEnd + 1;
+    if (indexStart >= numbers.length()) break;
+  }
+}
+
+String getEmergencyNumbers() {
+  String result = "";
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient https;
+    https.begin(client, emergencyNumbersURL);
+    int httpCode = https.GET();
+
+    if (httpCode == 200) {
+      String payload = https.getString();
+      Serial.println("✅ تم جلب الأرقام:");
+      Serial.println(payload);
+
+      DynamicJsonDocument doc(1024);
+      DeserializationError error = deserializeJson(doc, payload);
+
+      if (!error) {
+        JsonArray numbersArray = doc["numbers"];
+        for (int i = 0; i < numbersArray.size(); i++) {
+          result += numbersArray[i].as<String>();
+          if (i < numbersArray.size() - 1) result += ",";
+        }
+      } else {
+        Serial.println("❌ فشل في تحليل JSON");
+      }
+    } else {
+      Serial.printf("❌ فشل في جلب الأرقام: %d\n", httpCode);
+    }
+    https.end();
+  } else {
+    Serial.println("❌ لا يوجد اتصال WiFi لجلب الأرقام");
+  }
+  return result;
+}
+
+void sendMessage(String phoneNumber, String message) {
+  phoneNumber.trim();
+  
+  sim800l.println("AT+CMGS=\"" + phoneNumber + "\"");
+  delay(100); // مهلة بعد إرسال رقم الهاتف
+  sim800l.println(message);
+  delay(100); // مهلة بعد إرسال النص
+  sim800l.write(26);  // Ctrl+Z لإنهاء الرسالة
+  delay(4000);        // ⏱️ انتظر 4 ثوانٍ لإرسال الرسالة بالكامل
+
+  // طباعة رد GSM
+  while (sim800l.available()) {
+    String response = sim800l.readString();
+    Serial.print("📶 GSM Response: ");
+    Serial.println(response);
+  }
+
+  Serial.println("📩 تم إرسال الرسالة إلى: " + phoneNumber);
+}
+
+
+void sendSensorData(float temperature, bool gas, int gasValue, bool smoke, int smokeValue, bool fire) {
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient https;
+    https.begin(client, serverURL);
+    https.addHeader("Content-Type", "application/json");
+
+    String json = "{\"temperature\":" + String(temperature, 1) +
+                  ",\"gas\":" + String(gas ? "true" : "false") +
+                  ",\"gas_value\":" + String(gasValue) +
+                  ",\"smoke\":" + String(smoke ? "true" : "false") +
+                  ",\"smoke_value\":" + String(smokeValue) +
+                  ",\"fire\":" + String(fire ? "true" : "false") +
+                  ",\"system\": \"" + SYSTEM_CODE + "\"}";
+
+    int httpCode = https.POST(json);
+    if (httpCode > 0) {
+      Serial.printf("✅ تم إرسال البيانات: %d\n", httpCode);
+    } else {
+      Serial.printf("❌ فشل في POST: %s\n", https.errorToString(httpCode).c_str());
+    }
+    https.end();
+  } else {
+    Serial.println("❌ غير متصل بالواي فاي!");
+  }
+}
+
+void sendDeviceStatus(bool pump, bool fan) {
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient https;
+    String url = "https://fireguardbackend.onrender.com/api/update-devices/" + String(SYSTEM_CODE) + "/";
+    https.begin(client, url);
+    https.addHeader("Content-Type", "application/json");
+
+    String json = "{\"water_pump\": " + String(pump ? "true" : "false") +
+                  ", \"air_fan\": " + String(fan ? "true" : "false") + "}";
+
+    int httpCode = https.POST(json);
+    if (httpCode > 0) {
+      Serial.printf("✅ تم إرسال حالة الأجهزة: %d\n", httpCode);
+    } else {
+      Serial.printf("❌ فشل في إرسال الحالة: %s\n", https.errorToString(httpCode).c_str());
+    }
+    https.end();
+  } else {
+    Serial.println("❌ لا يوجد اتصال WiFi لإرسال الحالة");
+  }
+}
+
+void updateManualStatus() {
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient https;
+    String url = String(statusURLBase) + SYSTEM_CODE + "/";
+    https.begin(client, url);
+    int httpCode = https.GET();
+
+    if (httpCode == 200) {
+      String payload = https.getString();
+      manualPump = payload.indexOf("\"water_pump\":true") != -1;
+      manualFan = payload.indexOf("\"air_fan\":true") != -1;
+      Serial.print("🚰 حالة المضخة: "); Serial.println(manualPump ? "تشغيل" : "إيقاف");
+      Serial.print("💨 حالة المروحة: "); Serial.println(manualFan ? "تشغيل" : "إيقاف");
+    } else {
+      Serial.println("❌ فشل في جلب حالة الأجهزة");
+    }
+    https.end();
+  }
+}
+
+void sendATCommand(String cmd) {
+  sim800l.println(cmd);
+  delay(500);
+  while (sim800l.available()) {
+    String response = sim800l.readString();
+    Serial.print("📶 GSM Response: ");
+    Serial.println(response);
+  }
+}

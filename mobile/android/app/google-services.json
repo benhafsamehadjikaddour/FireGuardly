@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "30946574133",
+    "project_id": "fire-guard-app-5ec5e",
+    "storage_bucket": "fire-guard-app-5ec5e.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:30946574133:android:768b0d86b29cfb8d86967c",
+        "android_client_info": {
+          "package_name": "com.example.fireguardfrontend"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBJ8E8iEAi_vyyqxIFyTHyBhgbVLXwggLE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
